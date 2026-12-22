@@ -3,30 +3,13 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { promisify } = require("node:util");
+const { createUser, getUsers, isVercel, saveUser } = require("./lib/storage");
 
 const scrypt = promisify(crypto.scrypt);
 const PORT = Number(process.env.PORT || 3000);
 const PUBLIC_DIR = path.join(__dirname, "public");
-const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "data");
-const USERS_FILE = path.join(DATA_DIR, "users.json");
 const sessions = new Map();
 const SESSION_MAX_AGE = 1000 * 60 * 60 * 12;
-
-function readUsers() {
-  try {
-    return JSON.parse(fs.readFileSync(USERS_FILE, "utf8"));
-  } catch (error) {
-    if (error.code === "ENOENT") return [];
-    throw error;
-  }
-}
-
-function writeUsers(users) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  const tempFile = `${USERS_FILE}.${process.pid}.tmp`;
-  fs.writeFileSync(tempFile, JSON.stringify(users, null, 2), { mode: 0o600 });
-  fs.renameSync(tempFile, USERS_FILE);
-}
 
 async function hashPassword(password, salt = crypto.randomBytes(16).toString("hex")) {
   const derivedKey = await scrypt(password, salt, 64);
@@ -56,6 +39,16 @@ function sendJson(response, status, data, headers = {}) {
 }
 
 function readBody(request) {
+  if (request.body !== undefined) {
+    if (typeof request.body === "string") {
+      try {
+        return Promise.resolve(JSON.parse(request.body || "{}"));
+      } catch {
+        return Promise.reject(Object.assign(new Error("Invalid JSON"), { status: 400 }));
+      }
+    }
+    return Promise.resolve(request.body || {});
+  }
   return new Promise((resolve, reject) => {
     let body = "";
     request.on("data", (chunk) => {
@@ -78,8 +71,29 @@ function readBody(request) {
 
 function getSession(request) {
   const cookie = request.headers.cookie || "";
-  const token = cookie.match(/(?:^|;\s*)sid=([a-f0-9]+)/)?.[1];
+  const token = cookie.match(/(?:^|;\s*)sid=([A-Za-z0-9_.-]+)/)?.[1];
   if (!token) return null;
+  if (isVercel()) {
+    const [payload, signature] = token.split(".");
+    const secret = process.env.SESSION_SECRET ||
+      process.env.KV_REST_API_TOKEN ||
+      process.env.UPSTASH_REDIS_REST_TOKEN;
+    if (!secret || !payload || !signature) return null;
+    const expected = crypto.createHmac("sha256", secret).update(payload).digest();
+    let actual;
+    try {
+      actual = Buffer.from(signature, "hex");
+    } catch {
+      return null;
+    }
+    if (actual.length !== expected.length || !crypto.timingSafeEqual(actual, expected)) return null;
+    try {
+      const session = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+      return session.expiresAt > Date.now() ? { token, ...session } : null;
+    } catch {
+      return null;
+    }
+  }
   const session = sessions.get(token);
   if (!session || session.expiresAt < Date.now()) {
     sessions.delete(token);
@@ -90,9 +104,25 @@ function getSession(request) {
 }
 
 function setSession(response, user) {
-  const token = crypto.randomBytes(32).toString("hex");
-  sessions.set(token, { userId: user.id, expiresAt: Date.now() + SESSION_MAX_AGE });
-  const secure = process.env.NODE_ENV === "production" ? "; Secure" : "";
+  const session = { userId: user.id, expiresAt: Date.now() + SESSION_MAX_AGE };
+  let token;
+  if (isVercel()) {
+    const secret = process.env.SESSION_SECRET ||
+      process.env.KV_REST_API_TOKEN ||
+      process.env.UPSTASH_REDIS_REST_TOKEN;
+    if (!secret) {
+      const error = new Error("Session signing is not configured.");
+      error.status = 503;
+      throw error;
+    }
+    const payload = Buffer.from(JSON.stringify(session)).toString("base64url");
+    const signature = crypto.createHmac("sha256", secret).update(payload).digest("hex");
+    token = `${payload}.${signature}`;
+  } else {
+    token = crypto.randomBytes(32).toString("hex");
+    sessions.set(token, session);
+  }
+  const secure = process.env.NODE_ENV === "production" || isVercel() ? "; Secure" : "";
   response.setHeader(
     "Set-Cookie",
     `sid=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_MAX_AGE / 1000}${secure}`
@@ -114,25 +144,25 @@ function validateEmail(email) {
 }
 
 async function seedAdmin() {
-  const users = readUsers();
   const email = (process.env.ADMIN_EMAIL || "isha@gmail.com").trim().toLowerCase();
   const password = process.env.ADMIN_PASSWORD || "Isha@123";
-  if (!users.some((user) => user.email === email)) {
-    users.push({
-      id: crypto.randomUUID(),
-      name: "Hackathon Admin",
-      email,
-      passwordHash: await hashPassword(password),
-      role: "admin",
-      status: "approved",
-      createdAt: new Date().toISOString()
-    });
-    writeUsers(users);
-  }
+  await createUser({
+    id: crypto.randomUUID(),
+    name: "Hackathon Admin",
+    email,
+    passwordHash: await hashPassword(password),
+    role: "admin",
+    status: "approved",
+    createdAt: new Date().toISOString()
+  });
 }
 
 async function handleApi(request, response, url) {
-  const users = readUsers();
+  if (isVercel() && !handleApi.adminSeeded) {
+    await seedAdmin();
+    handleApi.adminSeeded = true;
+  }
+  const users = await getUsers();
   const { session, user } = findSessionUser(request, users);
 
   if (request.method === "GET" && url.pathname === "/api/session") {
@@ -162,10 +192,6 @@ async function handleApi(request, response, url) {
     if (password.length < 8 || password.length > 128) {
       return sendJson(response, 400, { error: "Your password must be at least 8 characters." });
     }
-    if (users.some((item) => item.email === email)) {
-      return sendJson(response, 409, { error: "An account with this email already exists." });
-    }
-
     const participant = {
       id: crypto.randomUUID(),
       name,
@@ -177,8 +203,9 @@ async function handleApi(request, response, url) {
       status: "pending",
       createdAt: new Date().toISOString()
     };
-    users.push(participant);
-    writeUsers(users);
+    if (!(await createUser(participant))) {
+      return sendJson(response, 409, { error: "An account with this email already exists." });
+    }
     return sendJson(response, 201, {
       message: "Registration received. An admin must approve your account before you can access the dashboard.",
       user: publicUser(participant)
@@ -242,7 +269,9 @@ async function handleApi(request, response, url) {
       const participant = users.find((item) => item.id === match[1] && item.role === "participant");
       if (!participant) return sendJson(response, 404, { error: "Participant not found." });
       participant.status = body.status;
-      writeUsers(users);
+      if (!(await saveUser(participant))) {
+        return sendJson(response, 404, { error: "Participant not found." });
+      }
       return sendJson(response, 200, { participant: publicUser(participant) });
     }
   }
@@ -279,10 +308,7 @@ function serveStatic(request, response, url) {
 async function start() {
   await seedAdmin();
   const server = http.createServer(async (request, response) => {
-    response.setHeader("X-Content-Type-Options", "nosniff");
-    response.setHeader("X-Frame-Options", "DENY");
-    response.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
-    response.setHeader("Content-Security-Policy", "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'self'; frame-ancestors 'none'");
+    setSecurityHeaders(response);
 
     let url;
     try {
@@ -307,7 +333,18 @@ async function start() {
   });
 }
 
-start().catch((error) => {
-  console.error("Could not start the hackathon portal:", error);
-  process.exitCode = 1;
-});
+function setSecurityHeaders(response) {
+  response.setHeader("X-Content-Type-Options", "nosniff");
+  response.setHeader("X-Frame-Options", "DENY");
+  response.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  response.setHeader("Content-Security-Policy", "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'self'; frame-ancestors 'none'");
+}
+
+module.exports = { handleApi, sendJson, setSecurityHeaders };
+
+if (require.main === module) {
+  start().catch((error) => {
+    console.error("Could not start the hackathon portal:", error);
+    process.exitCode = 1;
+  });
+}

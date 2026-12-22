@@ -1,0 +1,313 @@
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const http = require("node:http");
+const path = require("node:path");
+const { promisify } = require("node:util");
+
+const scrypt = promisify(crypto.scrypt);
+const PORT = Number(process.env.PORT || 3000);
+const PUBLIC_DIR = path.join(__dirname, "public");
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "data");
+const USERS_FILE = path.join(DATA_DIR, "users.json");
+const sessions = new Map();
+const SESSION_MAX_AGE = 1000 * 60 * 60 * 12;
+
+function readUsers() {
+  try {
+    return JSON.parse(fs.readFileSync(USERS_FILE, "utf8"));
+  } catch (error) {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  }
+}
+
+function writeUsers(users) {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  const tempFile = `${USERS_FILE}.${process.pid}.tmp`;
+  fs.writeFileSync(tempFile, JSON.stringify(users, null, 2), { mode: 0o600 });
+  fs.renameSync(tempFile, USERS_FILE);
+}
+
+async function hashPassword(password, salt = crypto.randomBytes(16).toString("hex")) {
+  const derivedKey = await scrypt(password, salt, 64);
+  return `${salt}:${derivedKey.toString("hex")}`;
+}
+
+async function verifyPassword(password, storedHash) {
+  const [salt, key] = storedHash.split(":");
+  if (!salt || !key) return false;
+  const derivedKey = await scrypt(password, salt, 64);
+  const expected = Buffer.from(key, "hex");
+  return expected.length === derivedKey.length && crypto.timingSafeEqual(expected, derivedKey);
+}
+
+function publicUser(user) {
+  const { passwordHash, ...safeUser } = user;
+  return safeUser;
+}
+
+function sendJson(response, status, data, headers = {}) {
+  response.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    ...headers
+  });
+  response.end(JSON.stringify(data));
+}
+
+function readBody(request) {
+  return new Promise((resolve, reject) => {
+    let body = "";
+    request.on("data", (chunk) => {
+      body += chunk;
+      if (body.length > 16_384) {
+        reject(Object.assign(new Error("Request body is too large"), { status: 413 }));
+        request.destroy();
+      }
+    });
+    request.on("end", () => {
+      try {
+        resolve(JSON.parse(body || "{}"));
+      } catch {
+        reject(Object.assign(new Error("Invalid JSON"), { status: 400 }));
+      }
+    });
+    request.on("error", reject);
+  });
+}
+
+function getSession(request) {
+  const cookie = request.headers.cookie || "";
+  const token = cookie.match(/(?:^|;\s*)sid=([a-f0-9]+)/)?.[1];
+  if (!token) return null;
+  const session = sessions.get(token);
+  if (!session || session.expiresAt < Date.now()) {
+    sessions.delete(token);
+    return null;
+  }
+  session.expiresAt = Date.now() + SESSION_MAX_AGE;
+  return { token, ...session };
+}
+
+function setSession(response, user) {
+  const token = crypto.randomBytes(32).toString("hex");
+  sessions.set(token, { userId: user.id, expiresAt: Date.now() + SESSION_MAX_AGE });
+  const secure = process.env.NODE_ENV === "production" ? "; Secure" : "";
+  response.setHeader(
+    "Set-Cookie",
+    `sid=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_MAX_AGE / 1000}${secure}`
+  );
+}
+
+function clearSession(response, token) {
+  if (token) sessions.delete(token);
+  response.setHeader("Set-Cookie", "sid=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
+}
+
+function findSessionUser(request, users) {
+  const session = getSession(request);
+  return session ? { session, user: users.find((item) => item.id === session.userId) } : {};
+}
+
+function validateEmail(email) {
+  return typeof email === "string" && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+
+async function seedAdmin() {
+  const users = readUsers();
+  const email = (process.env.ADMIN_EMAIL || "isha@gmail.com").trim().toLowerCase();
+  const password = process.env.ADMIN_PASSWORD || "Isha@123";
+  if (!users.some((user) => user.email === email)) {
+    users.push({
+      id: crypto.randomUUID(),
+      name: "Hackathon Admin",
+      email,
+      passwordHash: await hashPassword(password),
+      role: "admin",
+      status: "approved",
+      createdAt: new Date().toISOString()
+    });
+    writeUsers(users);
+  }
+}
+
+async function handleApi(request, response, url) {
+  const users = readUsers();
+  const { session, user } = findSessionUser(request, users);
+
+  if (request.method === "GET" && url.pathname === "/api/session") {
+    return sendJson(response, 200, { user: user ? publicUser(user) : null });
+  }
+
+  if (request.method === "POST" && url.pathname === "/api/register") {
+    const body = await readBody(request);
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+    const teamName = typeof body.teamName === "string" ? body.teamName.trim() : "";
+    const projectIdea = typeof body.projectIdea === "string" ? body.projectIdea.trim() : "";
+    const password = typeof body.password === "string" ? body.password : "";
+
+    if (name.length < 2 || name.length > 80) {
+      return sendJson(response, 400, { error: "Enter a name between 2 and 80 characters." });
+    }
+    if (!validateEmail(email) || email.length > 254) {
+      return sendJson(response, 400, { error: "Enter a valid email address." });
+    }
+    if (teamName.length < 2 || teamName.length > 80) {
+      return sendJson(response, 400, { error: "Enter a team name between 2 and 80 characters." });
+    }
+    if (projectIdea.length < 10 || projectIdea.length > 500) {
+      return sendJson(response, 400, { error: "Describe your idea in 10 to 500 characters." });
+    }
+    if (password.length < 8 || password.length > 128) {
+      return sendJson(response, 400, { error: "Your password must be at least 8 characters." });
+    }
+    if (users.some((item) => item.email === email)) {
+      return sendJson(response, 409, { error: "An account with this email already exists." });
+    }
+
+    const participant = {
+      id: crypto.randomUUID(),
+      name,
+      email,
+      teamName,
+      projectIdea,
+      passwordHash: await hashPassword(password),
+      role: "participant",
+      status: "pending",
+      createdAt: new Date().toISOString()
+    };
+    users.push(participant);
+    writeUsers(users);
+    return sendJson(response, 201, {
+      message: "Registration received. An admin must approve your account before you can access the dashboard.",
+      user: publicUser(participant)
+    });
+  }
+
+  if (request.method === "POST" && url.pathname === "/api/login") {
+    const body = await readBody(request);
+    const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+    const password = typeof body.password === "string" ? body.password : "";
+    const account = users.find((item) => item.email === email);
+    if (!account || !(await verifyPassword(password, account.passwordHash))) {
+      return sendJson(response, 401, { error: "Email or password is incorrect." });
+    }
+    if (account.role === "participant" && account.status !== "approved") {
+      const message = account.status === "rejected"
+        ? "Your registration was not approved. Please contact the event team."
+        : "Your registration is awaiting admin approval.";
+      return sendJson(response, 403, { error: message, status: account.status });
+    }
+    setSession(response, account);
+    return sendJson(response, 200, { user: publicUser(account) });
+  }
+
+  if (request.method === "POST" && url.pathname === "/api/logout") {
+    clearSession(response, session?.token);
+    return sendJson(response, 200, { message: "Signed out." });
+  }
+
+  if (request.method === "GET" && url.pathname === "/api/dashboard") {
+    if (!user || user.role !== "participant") {
+      return sendJson(response, 401, { error: "Sign in as an approved participant to continue." });
+    }
+    if (user.status !== "approved") {
+      return sendJson(response, 403, { error: "Your registration is awaiting approval." });
+    }
+    return sendJson(response, 200, { user: publicUser(user) });
+  }
+
+  if (
+    url.pathname === "/api/admin/participants" ||
+    /^\/api\/admin\/participants\/[a-f0-9-]+\/approval$/.test(url.pathname)
+  ) {
+    if (!user || user.role !== "admin") {
+      return sendJson(response, 403, { error: "Admin access required." });
+    }
+    if (request.method === "GET") {
+      const participants = users
+        .filter((item) => item.role === "participant")
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+        .map(publicUser);
+      return sendJson(response, 200, { participants });
+    }
+
+    const match = url.pathname.match(/^\/api\/admin\/participants\/([a-f0-9-]+)\/approval$/);
+    if (request.method === "PATCH" && match) {
+      const body = await readBody(request);
+      if (!["approved", "rejected", "pending"].includes(body.status)) {
+        return sendJson(response, 400, { error: "Choose an approval status." });
+      }
+      const participant = users.find((item) => item.id === match[1] && item.role === "participant");
+      if (!participant) return sendJson(response, 404, { error: "Participant not found." });
+      participant.status = body.status;
+      writeUsers(users);
+      return sendJson(response, 200, { participant: publicUser(participant) });
+    }
+  }
+
+  return sendJson(response, 404, { error: "Not found." });
+}
+
+function serveStatic(request, response, url) {
+  const requestedPath = url.pathname === "/" ? "/index.html" : decodeURIComponent(url.pathname);
+  const filePath = path.resolve(PUBLIC_DIR, `.${requestedPath}`);
+  if (!filePath.startsWith(`${PUBLIC_DIR}${path.sep}`)) {
+    response.writeHead(403);
+    return response.end("Forbidden");
+  }
+  fs.readFile(filePath, (error, contents) => {
+    if (error) {
+      response.writeHead(error.code === "ENOENT" ? 404 : 500);
+      return response.end("Not found");
+    }
+    const contentType = {
+      ".html": "text/html; charset=utf-8",
+      ".css": "text/css; charset=utf-8",
+      ".js": "text/javascript; charset=utf-8",
+      ".svg": "image/svg+xml"
+    }[path.extname(filePath)] || "application/octet-stream";
+    response.writeHead(200, {
+      "Content-Type": contentType,
+      "Cache-Control": "no-cache"
+    });
+    response.end(contents);
+  });
+}
+
+async function start() {
+  await seedAdmin();
+  const server = http.createServer(async (request, response) => {
+    response.setHeader("X-Content-Type-Options", "nosniff");
+    response.setHeader("X-Frame-Options", "DENY");
+    response.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+    response.setHeader("Content-Security-Policy", "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'self'; frame-ancestors 'none'");
+
+    let url;
+    try {
+      url = new URL(request.url, `http://${request.headers.host || "localhost"}`);
+      if (url.pathname.startsWith("/api/")) {
+        await handleApi(request, response, url);
+      } else if (request.method === "GET" || request.method === "HEAD") {
+        serveStatic(request, response, url);
+      } else {
+        sendJson(response, 405, { error: "Method not allowed." });
+      }
+    } catch (error) {
+      if (response.headersSent || response.destroyed) return;
+      sendJson(response, error.status || 500, {
+        error: error.status ? error.message : "Something went wrong. Please try again."
+      });
+      if (!error.status) console.error(error);
+    }
+  });
+  server.listen(PORT, () => {
+    console.log(`Hackathon portal ready at http://localhost:${PORT}`);
+  });
+}
+
+start().catch((error) => {
+  console.error("Could not start the hackathon portal:", error);
+  process.exitCode = 1;
+});

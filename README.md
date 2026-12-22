@@ -23,7 +23,7 @@ The site is served as static files, while the `/api/*` endpoints run as Vercel F
 
 1. In Vercel, choose **Add New → Project** and import `adhilhassanak/ishatrial`.
 2. Attach an Upstash Redis database using the Vercel Marketplace, or add `KV_REST_API_URL` and `KV_REST_API_TOKEN` (alternatively `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN`) to the Vercel project's environment variables.
-3. Set `ADMIN_EMAIL`, `ADMIN_PASSWORD`, and `SESSION_SECRET` in Vercel. Use a unique admin password and a long random session secret. The admin account is created in Redis on the first API request. [`.env.example`](./.env.example) lists the required variable names; never commit actual secrets.
+3. Set `ADMIN_EMAIL`, `ADMIN_PASSWORD`, and `SESSION_SECRET` in Vercel. Use a unique admin password and a long random session secret. Admin credentials are checked on the server from these environment variables, so admin sign-in and opening the dashboard do not read participant records. Participant records are fetched only after choosing **Load registrations**. [`.env.example`](./.env.example) lists the required variable names; never commit actual secrets.
 4. Redeploy after adding or changing environment variables.
 
 Until Redis is configured, the public landing page still works, but API requests return a setup error and registration/login are unavailable.

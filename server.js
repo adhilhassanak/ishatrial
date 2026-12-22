@@ -104,7 +104,13 @@ function getSession(request) {
 }
 
 function setSession(response, user) {
-  const session = { userId: user.id, expiresAt: Date.now() + SESSION_MAX_AGE };
+  const session = {
+    userId: user.id,
+    role: user.role,
+    email: user.email,
+    name: user.name,
+    expiresAt: Date.now() + SESSION_MAX_AGE
+  };
   let token;
   if (isVercel()) {
     const secret = process.env.SESSION_SECRET ||
@@ -134,13 +140,29 @@ function clearSession(response, token) {
   response.setHeader("Set-Cookie", "sid=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
 }
 
-function findSessionUser(request, users) {
-  const session = getSession(request);
-  return session ? { session, user: users.find((item) => item.id === session.userId) } : {};
-}
-
 function validateEmail(email) {
   return typeof email === "string" && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+
+function getAdminCredentials() {
+  const email = process.env.ADMIN_EMAIL?.trim().toLowerCase();
+  const password = process.env.ADMIN_PASSWORD;
+  if (isVercel() && (!email || !password)) {
+    const error = new Error("Admin sign-in is not configured. Set ADMIN_EMAIL and ADMIN_PASSWORD in the Vercel project settings.");
+    error.status = 503;
+    throw error;
+  }
+  return {
+    email: email || "isha@gmail.com",
+    password: password || "Isha@123"
+  };
+}
+
+function safeStringEqual(value, expected) {
+  const valueBuffer = Buffer.from(value, "utf8");
+  const expectedBuffer = Buffer.from(expected, "utf8");
+  return valueBuffer.length === expectedBuffer.length &&
+    crypto.timingSafeEqual(valueBuffer, expectedBuffer);
 }
 
 async function seedAdmin() {
@@ -158,15 +180,77 @@ async function seedAdmin() {
 }
 
 async function handleApi(request, response, url) {
-  if (isVercel() && !handleApi.adminSeeded) {
-    await seedAdmin();
-    handleApi.adminSeeded = true;
-  }
-  const users = await getUsers();
-  const { session, user } = findSessionUser(request, users);
+  const session = getSession(request);
+  let users;
+  const loadUsers = async () => {
+    if (!users) users = await getUsers();
+    return users;
+  };
+  const getSessionUser = async () => {
+    if (!session) return {};
+    if (session.role === "admin") {
+      return {
+        session,
+        user: {
+          id: session.userId,
+          name: session.name || "Hackathon Admin",
+          email: session.email,
+          role: "admin",
+          status: "approved"
+        }
+      };
+    }
+    const accounts = await loadUsers();
+    return {
+      session,
+      user: accounts.find((item) => item.id === session.userId)
+    };
+  };
 
   if (request.method === "GET" && url.pathname === "/api/session") {
+    const { user } = await getSessionUser();
     return sendJson(response, 200, { user: user ? publicUser(user) : null });
+  }
+
+  if (request.method === "POST" && url.pathname === "/api/logout") {
+    clearSession(response, session?.token);
+    return sendJson(response, 200, { message: "Signed out." });
+  }
+
+  if (request.method === "POST" && url.pathname === "/api/login") {
+    const body = await readBody(request);
+    const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+    const password = typeof body.password === "string" ? body.password : "";
+    const adminCredentials = getAdminCredentials();
+
+    if (email === adminCredentials.email) {
+      if (!safeStringEqual(password, adminCredentials.password)) {
+        return sendJson(response, 401, { error: "Email or password is incorrect." });
+      }
+      const admin = {
+        id: `admin:${adminCredentials.email}`,
+        name: "Hackathon Admin",
+        email: adminCredentials.email,
+        role: "admin",
+        status: "approved"
+      };
+      setSession(response, admin);
+      return sendJson(response, 200, { user: publicUser(admin) });
+    }
+
+    const accounts = await loadUsers();
+    const account = accounts.find((item) => item.email === email);
+    if (!account || !(await verifyPassword(password, account.passwordHash))) {
+      return sendJson(response, 401, { error: "Email or password is incorrect." });
+    }
+    if (account.role === "participant" && account.status !== "approved") {
+      const message = account.status === "rejected"
+        ? "Your registration was not approved. Please contact the event team."
+        : "Your registration is awaiting admin approval.";
+      return sendJson(response, 403, { error: message, status: account.status });
+    }
+    setSession(response, account);
+    return sendJson(response, 200, { user: publicUser(account) });
   }
 
   if (request.method === "POST" && url.pathname === "/api/register") {
@@ -212,30 +296,8 @@ async function handleApi(request, response, url) {
     });
   }
 
-  if (request.method === "POST" && url.pathname === "/api/login") {
-    const body = await readBody(request);
-    const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
-    const password = typeof body.password === "string" ? body.password : "";
-    const account = users.find((item) => item.email === email);
-    if (!account || !(await verifyPassword(password, account.passwordHash))) {
-      return sendJson(response, 401, { error: "Email or password is incorrect." });
-    }
-    if (account.role === "participant" && account.status !== "approved") {
-      const message = account.status === "rejected"
-        ? "Your registration was not approved. Please contact the event team."
-        : "Your registration is awaiting admin approval.";
-      return sendJson(response, 403, { error: message, status: account.status });
-    }
-    setSession(response, account);
-    return sendJson(response, 200, { user: publicUser(account) });
-  }
-
-  if (request.method === "POST" && url.pathname === "/api/logout") {
-    clearSession(response, session?.token);
-    return sendJson(response, 200, { message: "Signed out." });
-  }
-
   if (request.method === "GET" && url.pathname === "/api/dashboard") {
+    const { user } = await getSessionUser();
     if (!user || user.role !== "participant") {
       return sendJson(response, 401, { error: "Sign in as an approved participant to continue." });
     }
@@ -249,11 +311,12 @@ async function handleApi(request, response, url) {
     url.pathname === "/api/admin/participants" ||
     /^\/api\/admin\/participants\/[a-f0-9-]+\/approval$/.test(url.pathname)
   ) {
+    const { user } = await getSessionUser();
     if (!user || user.role !== "admin") {
       return sendJson(response, 403, { error: "Admin access required." });
     }
     if (request.method === "GET") {
-      const participants = users
+      const participants = (await loadUsers())
         .filter((item) => item.role === "participant")
         .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
         .map(publicUser);
@@ -266,7 +329,7 @@ async function handleApi(request, response, url) {
       if (!["approved", "rejected", "pending"].includes(body.status)) {
         return sendJson(response, 400, { error: "Choose an approval status." });
       }
-      const participant = users.find((item) => item.id === match[1] && item.role === "participant");
+      const participant = (await loadUsers()).find((item) => item.id === match[1] && item.role === "participant");
       if (!participant) return sendJson(response, 404, { error: "Participant not found." });
       participant.status = body.status;
       if (!(await saveUser(participant))) {

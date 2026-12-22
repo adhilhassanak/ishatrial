@@ -55,11 +55,36 @@ function participantDashboard(user) {
     </div>`;
 }
 
-async function loadAdminDashboard(user) {
+function renderAdminDashboard() {
   document.querySelector("#dashboard-title").textContent = "Admin review.";
   document.querySelector("#dashboard-subtitle").textContent = "Review registrations and manage participant access.";
-  dashboardContent.innerHTML = `<p class="message">Loading registrations…</p>`;
-  const { participants } = await request("/api/admin/participants");
+  dashboardContent.innerHTML = `
+    <div class="content-card admin-overview">
+      <div>
+        <span class="summary-label">ADMIN ACCESS</span>
+        <h2>Your dashboard is ready.</h2>
+        <p>Your admin session is active. Participant records are only loaded when you request them.</p>
+      </div>
+      <button class="button button-primary" type="button" data-load-participants>Load registrations <span aria-hidden="true">↗</span></button>
+    </div>
+    <div id="admin-results"></div>`;
+}
+
+async function loadAdminParticipants() {
+  const results = document.querySelector("#admin-results");
+  results.innerHTML = `<div class="empty-state">Loading participant registrations…</div>`;
+  let participants;
+  try {
+    ({ participants } = await request("/api/admin/participants"));
+  } catch (error) {
+    results.innerHTML = `
+      <div class="content-card admin-storage-error">
+        <h2>Participant list unavailable</h2>
+        <p>Admin sign-in succeeded, but participant records could not be loaded.</p>
+        <p>${escapeHtml(error.message)}</p>
+      </div>`;
+    throw error;
+  }
   const pending = participants.filter((person) => person.status === "pending").length;
   const approved = participants.filter((person) => person.status === "approved").length;
   const rejected = participants.filter((person) => person.status === "rejected").length;
@@ -67,7 +92,7 @@ async function loadAdminDashboard(user) {
     const order = { pending: 0, approved: 1, rejected: 2 };
     return order[a.status] - order[b.status] || a.createdAt.localeCompare(b.createdAt);
   });
-  dashboardContent.innerHTML = `
+  results.innerHTML = `
     <div class="stats-grid">
       <div class="stat-card"><span>Awaiting review</span><strong>${pending}</strong></div>
       <div class="stat-card"><span>Approved</span><strong>${approved}</strong></div>
@@ -105,7 +130,7 @@ async function openDashboard(user) {
   showView("dashboard");
   setMessage(dashboardMessage, "");
   try {
-    if (user.role === "admin") await loadAdminDashboard(user);
+    if (user.role === "admin") renderAdminDashboard();
     else {
       const result = await request("/api/dashboard");
       participantDashboard(result.user);
@@ -180,6 +205,20 @@ document.querySelector("#logout-button").addEventListener("click", async () => {
 });
 
 dashboardContent.addEventListener("click", async (event) => {
+  const loadButton = event.target.closest("[data-load-participants]");
+  if (loadButton) {
+    loadButton.disabled = true;
+    setMessage(dashboardMessage, "");
+    try {
+      await loadAdminParticipants();
+    } catch (error) {
+      setMessage(dashboardMessage, error.message, true);
+    } finally {
+      loadButton.disabled = false;
+    }
+    return;
+  }
+
   const button = event.target.closest("[data-approval]");
   if (!button) return;
   button.disabled = true;
@@ -189,7 +228,7 @@ dashboardContent.addEventListener("click", async (event) => {
       method: "PATCH",
       body: JSON.stringify({ status: button.dataset.approval })
     });
-    await loadAdminDashboard(currentUser);
+    await loadAdminParticipants();
     setMessage(dashboardMessage, "Registration status updated.");
   } catch (error) {
     setMessage(dashboardMessage, error.message, true);
